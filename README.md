@@ -1,4 +1,4 @@
-# SRT Translator
+# Blaze SRT Translator
 
 Ứng dụng Windows đơn giản để dịch phụ đề `.srt` bằng [Blaze API](https://blaze.vn): chọn file SRT, bấm **Dịch**, nhận file SRT đã dịch.
 

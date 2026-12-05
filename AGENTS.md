@@ -1,4 +1,4 @@
-# SRT Translator — hướng dẫn cho agent
+# Blaze SRT Translator — hướng dẫn cho agent
 
 Ứng dụng desktop (Tkinter, Windows) dịch file phụ đề `.srt` sang ngôn ngữ khác bằng Blaze API.
 Mặc định: **Tiếng Trung (zh) → Tiếng Việt (vi)**. Giữ nguyên số thứ tự và timestamp, chỉ dịch nội dung.

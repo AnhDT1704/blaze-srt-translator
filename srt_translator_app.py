@@ -41,7 +41,7 @@ def output_path_for(source: Path, target: str, folder: Path | None) -> Path:
 class TranslatorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        root.title("Dịch phụ đề SRT - Blaze")
+        root.title("Blaze SRT Translator - Dịch phụ đề SRT")
         root.geometry("780x640")
         root.minsize(620, 460)
 
