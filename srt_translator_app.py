@@ -1,6 +1,7 @@
-"""Ứng dụng dịch phụ đề SRT đơn giản: chọn file SRT → nhận file SRT đã dịch.
+"""Ứng dụng dịch phụ đề: chọn file SRT hoặc video/audio → nhận file SRT đã dịch.
 
-Mặc định: SRT tiếng Trung → SRT tiếng Việt. Giữ nguyên số thứ tự và thời gian từng dòng.
+Video/audio được nhận dạng giọng nói bằng Blaze STT thành SRT ngôn ngữ gốc trước, rồi dịch.
+Mặc định: tiếng Trung → tiếng Việt. Giữ nguyên số thứ tự và thời gian từng dòng.
 Dùng BLAZE_API_KEY (hoặc OPENAI_API_KEY) trong file .env cùng thư mục.
 """
 
@@ -19,8 +20,11 @@ from srt_translate import (
     TARGET_LANGUAGES,
     ToolError,
     default_output_path,
+    ensure_global_glossary,
+    glossary_path_for,
     translate_srt,
 )
+from srt_stt import MEDIA_SUFFIXES, STT_LANGUAGES, is_media, stt_language_for, transcribe_to_srt
 
 AUTO = "auto"
 SOURCE_CHOICES: dict[str, str] = {"zh": "Tiếng Trung", AUTO: "Tự nhận diện"}
@@ -36,6 +40,14 @@ def _label(code: str, names: dict[str, str]) -> str:
 
 def output_path_for(source: Path, target: str, folder: Path | None) -> Path:
     return default_output_path(source, target, folder)
+
+
+def source_srt_for(media: Path, language: str, folder: Path | None) -> Path:
+    """SRT ngôn ngữ gốc tạo từ video: <tên video>_<mã gốc>.srt."""
+    return (folder or media.parent) / f"{media.stem}_{language}.srt"
+
+
+MEDIA_PATTERN = " ".join(f"*{suffix}" for suffix in MEDIA_SUFFIXES)
 
 
 class TranslatorApp:
@@ -59,7 +71,7 @@ class TranslatorApp:
         self.output_dir_var = tk.StringVar(value="")
         self.glossary_var = tk.BooleanVar(value=True)
         self.asr_var = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="Chọn file SRT để bắt đầu.")
+        self.status_var = tk.StringVar(value="Chọn file SRT hoặc video để bắt đầu.")
 
         self._build()
         root.after(100, self._poll)
@@ -72,7 +84,7 @@ class TranslatorApp:
         frame.columnconfigure(1, weight=1)
 
         # File đầu vào
-        ttk.Label(frame, text="File SRT:").grid(row=0, column=0, sticky="nw", **pad)
+        ttk.Label(frame, text="File SRT\nhoặc video:").grid(row=0, column=0, sticky="nw", **pad)
         files_box = ttk.Frame(frame)
         files_box.grid(row=0, column=1, sticky="nsew", **pad)
         files_box.columnconfigure(0, weight=1)
@@ -85,6 +97,9 @@ class TranslatorApp:
         buttons.grid(row=0, column=2, sticky="n", **pad)
         ttk.Button(buttons, text="Chọn file...", command=self.pick_files).pack(fill="x")
         ttk.Button(buttons, text="Xóa danh sách", command=self.clear_files).pack(fill="x", pady=4)
+        ttk.Button(
+            buttons, text="Tên riêng giữ nguyên...", command=self.open_global_glossary
+        ).pack(fill="x")
 
         # Ngôn ngữ
         ttk.Label(frame, text="Ngôn ngữ gốc:").grid(row=1, column=0, sticky="w", **pad)
@@ -167,7 +182,13 @@ class TranslatorApp:
     # ------------------------------------------------------------ actions
     def pick_files(self) -> None:
         chosen = filedialog.askopenfilenames(
-            title="Chọn file SRT", filetypes=[("Phụ đề SRT", "*.srt"), ("Tất cả", "*.*")]
+            title="Chọn file SRT hoặc video/audio",
+            filetypes=[
+                ("Phụ đề hoặc video/audio", f"*.srt {MEDIA_PATTERN}"),
+                ("Phụ đề SRT", "*.srt"),
+                ("Video/audio", MEDIA_PATTERN),
+                ("Tất cả", "*.*"),
+            ],
         )
         for name in chosen:
             path = Path(name)
@@ -182,12 +203,17 @@ class TranslatorApp:
             return
         self.files.clear()
         self.file_list.delete(0, "end")
-        self.status_var.set("Chọn file SRT để bắt đầu.")
+        self.status_var.set("Chọn file SRT hoặc video để bắt đầu.")
 
     def pick_output_dir(self) -> None:
         folder = filedialog.askdirectory(title="Chọn thư mục lưu file dịch")
         if folder:
             self.output_dir_var.set(folder)
+
+    def open_global_glossary(self) -> None:
+        """Mở từ điển tên riêng chung (tên game, phim, nhân vật...) để người dùng thêm/sửa."""
+        path = ensure_global_glossary()
+        os.startfile(path)  # type: ignore[attr-defined]
 
     def open_output_folder(self) -> None:
         if self.last_output and self.last_output.parent.exists():
@@ -209,7 +235,7 @@ class TranslatorApp:
         if self.busy():
             return
         if not self.files:
-            messagebox.showinfo("Thiếu file", "Hãy chọn ít nhất một file SRT.")
+            messagebox.showinfo("Thiếu file", "Hãy chọn ít nhất một file SRT hoặc video.")
             return
         source = self.source_labels[self.source_var.get()]
         target = self.target_labels[self.target_var.get()]
@@ -222,6 +248,14 @@ class TranslatorApp:
         if folder and not folder.is_dir():
             messagebox.showwarning("Sai thư mục", f"Không tìm thấy thư mục:\n{folder}")
             return
+        if source not in STT_LANGUAGES and any(is_media(path) for path in self.files):
+            supported = ", ".join(STT_LANGUAGES.values())
+            if not messagebox.askokcancel(
+                "Nhận dạng giọng nói",
+                f"Blaze STT chỉ nhận dạng được: {supported}.\n"
+                "Với video, app sẽ nhận dạng giọng nói theo Tiếng Trung. Tiếp tục?",
+            ):
+                return
 
         jobs = [(path, output_path_for(path, target, folder)) for path in self.files]
         existing = [out for _, out in jobs if out.exists()]
@@ -236,14 +270,16 @@ class TranslatorApp:
         self.progress.configure(value=0, maximum=100)
         self.worker = threading.Thread(
             target=self._run,
-            args=(jobs, source, target, provider, self.glossary_var.get(), self.asr_var.get()),
+            args=(
+                jobs, source, target, provider, self.glossary_var.get(), self.asr_var.get(), folder,
+            ),
             daemon=True,
         )
         self.worker.start()
 
     def _run(
         self, jobs: list[tuple[Path, Path]], source: str, target: str, provider: str,
-        use_glossary: bool, asr_source: bool,
+        use_glossary: bool, asr_source: bool, folder: Path | None = None,
     ) -> None:
         done_files = 0
         failed: list[str] = []
@@ -251,14 +287,46 @@ class TranslatorApp:
             self.events.put(("status", f"Đang dịch file {number}/{len(jobs)}: {src.name}"))
             self.log(f"=== {src.name} → {out.name}")
 
-            def progress(done: int, total: int, number: int = number) -> None:
-                part = done / total if total else 1
-                self.events.put(("progress", ((number - 1) + part) / len(jobs) * 100))
+            media = is_media(src)
+            # Video: nửa đầu thanh tiến độ cho nhận dạng giọng nói, nửa sau cho dịch.
+            phases = (0.0, 0.5, 1.0) if media else (0.0, 0.0, 1.0)
+
+            def reporter(phase: int, number: int = number):
+                low, high = phases[phase], phases[phase + 1]
+
+                def progress(done: int, total: int) -> None:
+                    part = low + (high - low) * (done / total if total else 1)
+                    self.events.put(("progress", ((number - 1) + part) / len(jobs) * 100))
+
+                return progress
 
             try:
+                srt_source = src
+                file_source_language = source
+                file_asr = asr_source
+                if media:
+                    stt_language = stt_language_for(source)
+                    srt_source = source_srt_for(src, stt_language, folder)
+                    file_source_language = stt_language
+                    file_asr = True  # phụ đề từ nhận dạng giọng nói luôn có thể sai chữ
+                    if srt_source.is_file():
+                        self.log(
+                            f"Dùng lại phụ đề gốc đã nhận dạng trước đó: {srt_source.name} "
+                            "(xóa file này nếu muốn nhận dạng lại)."
+                        )
+                    else:
+                        self.events.put(
+                            ("status", f"Đang nhận dạng giọng nói {number}/{len(jobs)}: {src.name}")
+                        )
+                        lines = transcribe_to_srt(
+                            src, srt_source, stt_language, log=self.log, progress=reporter(0)
+                        )
+                        self.log(f"Đã tạo phụ đề gốc {lines} dòng → {srt_source.name}")
+                    self.events.put(("status", f"Đang dịch file {number}/{len(jobs)}: {src.name}"))
                 count = translate_srt(
-                    src, out, target, provider, log=self.log, progress=progress,
-                    source_language=source, use_glossary=use_glossary, asr_source=asr_source,
+                    srt_source, out, target, provider, log=self.log, progress=reporter(1),
+                    source_language=file_source_language, use_glossary=use_glossary,
+                    asr_source=file_asr, glossary_path=glossary_path_for(srt_source),
                 )
             except (ToolError, ValueError, OSError) as exc:
                 failed.append(src.name)

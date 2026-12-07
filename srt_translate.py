@@ -231,6 +231,15 @@ def _parse_numbered(output: str, expected: int) -> list[str] | None:
     return [found[number] for number in range(1, expected + 1)]
 
 
+PROPER_NAME_RULE = (
+    "Do NOT translate titles and brand names: names of games, films, shows, apps, channels, "
+    "brands and products must use their official international name (usually the English title, "
+    "e.g. the horror game 恐怖老奶奶 / 恐怖奶奶 is 'Granny', 恐怖老奶奶2 is 'Granny 2', "
+    "波比的游戏时间 is 'Poppy Playtime'), never a literal translation. Words already written in "
+    "Latin letters (names, English words, usernames) stay exactly as written."
+)
+
+
 def _instructions(
     target: str, tagged: bool = False, context: str = "", source: str = "auto", extra: str = ""
 ) -> str:
@@ -265,6 +274,7 @@ def _instructions(
         "Keep character names consistent (same romanization every time). Keep lines concise and "
         "natural for voice-over."
     )
+    rules.append(PROPER_NAME_RULE)
     if extra:
         rules.append(extra)
     if context:
@@ -385,6 +395,8 @@ def _glossary_request(target: str, asr_source: bool) -> str:
         "a person's name or a title. Translate meaning, do not transliterate common words. "
         f"At most {GLOSSARY_MAX} lines, no numbering, no other text."
     )
+    rules.append(PROPER_NAME_RULE + " In the glossary, such titles use the official name as "
+                 "their translation column.")
     return "\n".join(rules)
 
 
@@ -412,12 +424,44 @@ def write_glossary(entries: list[GlossaryEntry], path: Path) -> None:
     path.write_text(GLOSSARY_HEADER + "\n".join(lines) + "\n", encoding="utf-8")
 
 
+GLOBAL_GLOSSARY_PATH = APP_DIR / "tu_dien_chung.txt"
+GLOBAL_GLOSSARY_TEMPLATE = """# Từ điển tên riêng dùng cho MỌI lần dịch (ưu tiên cao nhất, hơn bảng thuật ngữ tự lập).
+# Mỗi dòng:  chữ trong phụ đề gốc => cách viết bắt buộc trong bản dịch
+# (hoặc 3 cột như bảng thuật ngữ: chữ trong file => chữ đúng => bản dịch).
+# Dùng để giữ nguyên tên game, phim, kênh, nhân vật... Dòng bắt đầu bằng # bị bỏ qua.
+恐怖老奶奶 => Granny
+恐怖奶奶 => Granny
+波比的游戏时间 => Poppy Playtime
+"""
+
+
+def load_global_glossary(path: Path = GLOBAL_GLOSSARY_PATH) -> list[GlossaryEntry]:
+    if not path.is_file():
+        return []
+    return parse_glossary(path.read_text(encoding="utf-8-sig"))
+
+
+def ensure_global_glossary(path: Path = GLOBAL_GLOSSARY_PATH) -> Path:
+    if not path.is_file():
+        path.write_text(GLOBAL_GLOSSARY_TEMPLATE, encoding="utf-8")
+    return path
+
+
 def glossary_path_for(source: Path) -> Path:
     return source.with_name(f"{source.stem}_thuat_ngu.txt")
 
 
-def _instructions_extra(glossary: list[GlossaryEntry], asr_source: bool) -> str:
+def _instructions_extra(
+    glossary: list[GlossaryEntry], asr_source: bool, fixed: list[GlossaryEntry] | None = None
+) -> str:
     rules = []
+    if fixed:
+        rules.append(
+            "FIXED NAMES chosen by the user (highest priority, override everything else). Whenever "
+            "the source term (or a misrecognized spelling of it) appears, write exactly the given "
+            "form:\n"
+            + "\n".join(f"{term} => {translation}" for term, _fixed, translation in fixed)
+        )
     if asr_source:
         rules.append(
             "The source lines come from automatic speech recognition and may contain homophone "
@@ -499,7 +543,12 @@ def translate_srt(
         for term, fixed, translation in glossary:
             shown = term if fixed == term else f"{term} ({fixed})"
             log(f"  {shown} → {translation}")
-    extra = _instructions_extra(glossary, asr_source)
+    fixed = load_global_glossary()
+    if fixed:
+        fixed_terms = {term for term, _f, _t in fixed}
+        glossary = [entry for entry in glossary if entry[0] not in fixed_terms]
+        log(f"Dùng từ điển tên riêng chung ({len(fixed)} mục): {GLOBAL_GLOSSARY_PATH.name}")
+    extra = _instructions_extra(glossary, asr_source, fixed)
 
     def call(texts: list[str], tags: list[str | None] | None, context: str) -> str:
         return raw_call(

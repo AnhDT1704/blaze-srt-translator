@@ -1,0 +1,7 @@
+# Từ điển tên riêng dùng cho MỌI lần dịch (ưu tiên cao nhất, hơn bảng thuật ngữ tự lập).
+# Mỗi dòng:  chữ trong phụ đề gốc => cách viết bắt buộc trong bản dịch
+# (hoặc 3 cột như bảng thuật ngữ: chữ trong file => chữ đúng => bản dịch).
+# Dùng để giữ nguyên tên game, phim, kênh, nhân vật... Dòng bắt đầu bằng # bị bỏ qua.
+恐怖老奶奶 => Granny
+恐怖奶奶 => Granny
+波比的游戏时间 => Poppy Playtime
