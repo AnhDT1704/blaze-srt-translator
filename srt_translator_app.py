@@ -7,19 +7,29 @@ Dùng BLAZE_API_KEY (hoặc OPENAI_API_KEY) trong file .env cùng thư mục.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import queue
+import re
 import threading
+import time
+import uuid
+import webbrowser
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from dotenv import dotenv_values
+
 from srt_translate import (
+    ENV_PATH,
     PROVIDER_BLAZE,
+    PROVIDER_GEMINI,
     PROVIDER_OPENAI,
     TARGET_LANGUAGES,
     ToolError,
     default_output_path,
+    env_value,
     ensure_global_glossary,
     glossary_path_for,
     translate_srt,
@@ -29,7 +39,20 @@ from srt_stt import MEDIA_SUFFIXES, STT_LANGUAGES, is_media, stt_language_for, t
 AUTO = "auto"
 SOURCE_CHOICES: dict[str, str] = {"zh": "Tiếng Trung", AUTO: "Tự nhận diện"}
 SOURCE_CHOICES.update({code: name for code, name in TARGET_LANGUAGES.items() if code != "zh"})
-PROVIDERS = {PROVIDER_BLAZE: "Blaze", PROVIDER_OPENAI: "ChatGPT (cần OPENAI_API_KEY)"}
+PROVIDERS = {
+    PROVIDER_GEMINI: "Gemini (dịch hay hơn, cần key Gemini trong .env)",
+    PROVIDER_BLAZE: "Blaze",
+    PROVIDER_OPENAI: "ChatGPT (cần OPENAI_API_KEY)",
+}
+
+
+def default_provider() -> str:
+    """Có key Gemini thì mặc định dịch bằng Gemini, không thì Blaze."""
+    if env_value("GEMINI_API_KEYS") or any(
+        name.startswith("GEMINI_KEY_") and value for name, value in dotenv_values(ENV_PATH).items()
+    ):
+        return PROVIDER_GEMINI
+    return PROVIDER_BLAZE
 DEFAULT_SOURCE = "zh"
 DEFAULT_TARGET = "vi"
 
@@ -49,12 +72,43 @@ def source_srt_for(media: Path, language: str, folder: Path | None) -> Path:
 
 MEDIA_PATTERN = " ".join(f"*{suffix}" for suffix in MEDIA_SUFFIXES)
 
+# Trang tải video người dùng tự thao tác (app chỉ mở trang + chép link, không tự tải).
+DOWNLOAD_SITE = os.environ.get("DOWNLOAD_SITE_URL") or "https://tainhanhvideo.com/"
+WATCH_TIMEOUT_SECONDS = 15 * 60
+PARTIAL_SUFFIXES = (".crdownload", ".part", ".partial", ".download", ".tmp")
+URL_RE = re.compile(r"https?://[^\s\"'<>，。]+")
+
+
+def downloads_dir() -> Path:
+    """Thư mục Downloads thật của Windows (kể cả khi đã đổi sang ổ khác)."""
+    try:
+        folder_id = uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}")
+        buffer = ctypes.c_wchar_p()
+        guid = ctypes.c_byte * 16
+        result = ctypes.windll.shell32.SHGetKnownFolderPath(  # type: ignore[attr-defined]
+            ctypes.byref(guid.from_buffer_copy(folder_id.bytes_le)), 0, None,
+            ctypes.byref(buffer),
+        )
+        if result == 0 and buffer.value:
+            path = Path(buffer.value)
+            ctypes.windll.ole32.CoTaskMemFree(buffer)  # type: ignore[attr-defined]
+            return path
+    except (AttributeError, OSError, ValueError):
+        pass
+    return Path.home() / "Downloads"
+
+
+def extract_url(text: str) -> str | None:
+    """Lấy link từ đoạn chia sẻ của Douyin (thường kèm chữ, vd. '复制打开抖音 https://v.douyin.com/xx/')."""
+    match = URL_RE.search(text)
+    return match.group(0) if match else None
+
 
 class TranslatorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title("Blaze SRT Translator - Dịch phụ đề SRT")
-        root.geometry("780x640")
+        root.geometry("780x740")
         root.minsize(620, 460)
 
         self.files: list[Path] = []
@@ -67,11 +121,16 @@ class TranslatorApp:
 
         self.source_var = tk.StringVar(value=_label(DEFAULT_SOURCE, SOURCE_CHOICES))
         self.target_var = tk.StringVar(value=_label(DEFAULT_TARGET, TARGET_LANGUAGES))
-        self.provider_var = tk.StringVar(value=PROVIDERS[PROVIDER_BLAZE])
+        self.provider_var = tk.StringVar(value=PROVIDERS[default_provider()])
         self.output_dir_var = tk.StringVar(value="")
         self.glossary_var = tk.BooleanVar(value=True)
         self.asr_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="Chọn file SRT hoặc video để bắt đầu.")
+        self.link_var = tk.StringVar(value="")
+        self.watch_job: str | None = None
+        self.watch_dir: Path | None = None
+        self.watch_since = 0.0
+        self.watch_sizes: dict[Path, int] = {}
 
         self._build()
         root.after(100, self._poll)
@@ -79,6 +138,7 @@ class TranslatorApp:
     # ------------------------------------------------------------------ UI
     def _build(self) -> None:
         pad = {"padx": 10, "pady": 4}
+        self._build_link()
         frame = ttk.Frame(self.root, padding=10)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
@@ -179,6 +239,99 @@ class TranslatorApp:
 
         self.last_output: Path | None = None
 
+    def _build_link(self) -> None:
+        box = ttk.LabelFrame(self.root, text="Link video (Douyin...) - tải qua web", padding=(10, 6))
+        box.pack(fill="x", padx=10, pady=(10, 0))
+        box.columnconfigure(0, weight=1)
+        entry = ttk.Entry(box, textvariable=self.link_var)
+        entry.grid(row=0, column=0, sticky="ew")
+        entry.bind("<Return>", lambda _event: self.toggle_web_download())
+        self.web_button = ttk.Button(box, text="Tải qua web", command=self.toggle_web_download)
+        self.web_button.grid(row=0, column=1, padx=(8, 0))
+        ttk.Label(
+            box, foreground="#666", wraplength=700,
+            text=(
+                f"Dán link rồi bấm Tải qua web: app chép link và mở {DOWNLOAD_SITE}. Bạn dán link "
+                "(Ctrl+V) và bấm tải trên trang. Khi file về thư mục Downloads, app tự nhận và dịch."
+            ),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+    # ------------------------------------------------------ tải qua web
+    def toggle_web_download(self) -> None:
+        if self.watch_job is not None:
+            self.stop_watching("Đã hủy chờ file tải về.")
+            return
+        url = extract_url(self.link_var.get())
+        if not url:
+            messagebox.showinfo("Thiếu link", "Hãy dán link video (vd. https://v.douyin.com/...).")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self.root.update()  # giữ nội dung clipboard sau khi Tk trả quyền
+        webbrowser.open(DOWNLOAD_SITE)
+        self.watch_dir = downloads_dir()
+        self.watch_since = time.time() - 2
+        self.watch_sizes = {}
+        self.web_button.configure(text="Hủy chờ")
+        self.status_var.set(f"Đang chờ file tải về trong {self.watch_dir} ...")
+        self._append_log(
+            f"Đã chép link vào bộ nhớ tạm và mở {DOWNLOAD_SITE}. Dán link (Ctrl+V), bấm tải "
+            f"video/audio. App đang theo dõi thư mục {self.watch_dir}."
+        )
+        self.watch_job = self.root.after(1000, self._watch_tick)
+
+    def stop_watching(self, message: str) -> None:
+        if self.watch_job is not None:
+            self.root.after_cancel(self.watch_job)
+        self.watch_job = None
+        self.web_button.configure(text="Tải qua web")
+        self.status_var.set(message)
+        self._append_log(message)
+
+    def _finished_download(self) -> Path | None:
+        """File media mới trong Downloads, đã tải xong (kích thước đứng yên qua 2 lần kiểm tra)."""
+        assert self.watch_dir is not None
+        try:
+            entries = list(self.watch_dir.iterdir())
+        except OSError:
+            return None
+        names = {entry.name.lower() for entry in entries}
+        for entry in entries:
+            if entry.suffix.lower() not in MEDIA_SUFFIXES or not entry.is_file():
+                continue
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < self.watch_since:
+                continue
+            if any(f"{entry.name.lower()}{suffix}" in names for suffix in PARTIAL_SUFFIXES):
+                continue  # Firefox: file đích + file .part khi đang tải
+            previous = self.watch_sizes.get(entry)
+            self.watch_sizes[entry] = stat.st_size
+            if stat.st_size > 0 and previous == stat.st_size:
+                return entry
+        return None
+
+    def _watch_tick(self) -> None:
+        self.watch_job = None
+        if time.time() - self.watch_since > WATCH_TIMEOUT_SECONDS:
+            self.stop_watching("Quá 15 phút chưa thấy file tải về, đã ngừng chờ.")
+            return
+        found = self._finished_download()
+        if found is None:
+            self.watch_job = self.root.after(1000, self._watch_tick)
+            return
+        self.stop_watching(f"Đã nhận file tải về: {found.name}")
+        if found not in self.files:
+            self.files.append(found)
+            self.file_list.insert("end", str(found))
+        self.link_var.set("")
+        if self.busy():
+            self._append_log("App đang dịch file khác; file mới đã thêm vào danh sách, bấm Dịch sau.")
+            return
+        self.start([found])
+
     # ------------------------------------------------------------ actions
     def pick_files(self) -> None:
         chosen = filedialog.askopenfilenames(
@@ -231,10 +384,12 @@ class TranslatorApp:
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def start(self) -> None:
+    def start(self, only: list[Path] | None = None) -> None:
+        """Dịch các file trong danh sách (hoặc chỉ các file `only`, vd. file vừa tải về)."""
         if self.busy():
             return
-        if not self.files:
+        files = list(only) if only else list(self.files)
+        if not files:
             messagebox.showinfo("Thiếu file", "Hãy chọn ít nhất một file SRT hoặc video.")
             return
         source = self.source_labels[self.source_var.get()]
@@ -248,7 +403,7 @@ class TranslatorApp:
         if folder and not folder.is_dir():
             messagebox.showwarning("Sai thư mục", f"Không tìm thấy thư mục:\n{folder}")
             return
-        if source not in STT_LANGUAGES and any(is_media(path) for path in self.files):
+        if source not in STT_LANGUAGES and any(is_media(path) for path in files):
             supported = ", ".join(STT_LANGUAGES.values())
             if not messagebox.askokcancel(
                 "Nhận dạng giọng nói",
@@ -257,7 +412,7 @@ class TranslatorApp:
             ):
                 return
 
-        jobs = [(path, output_path_for(path, target, folder)) for path in self.files]
+        jobs = [(path, output_path_for(path, target, folder)) for path in files]
         existing = [out for _, out in jobs if out.exists()]
         if existing and not messagebox.askyesno(
             "Ghi đè?",

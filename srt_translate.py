@@ -24,6 +24,10 @@ ENV_PATH = APP_DIR / ".env"
 BLAZE_TRANSLATE_URL = "https://api.blaze.vn/v1/translate-advanced"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_OPENAI_MODEL = "gpt-5-mini"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# Thứ tự ưu tiên: model mới/tốt nhất trước; quá tải (503) thì lùi xuống model kế tiếp.
+# Dòng Pro không có hạn mức miễn phí nên không đưa vào mặc định (đổi bằng GEMINI_MODELS trong .env).
+DEFAULT_GEMINI_MODELS = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash")
 
 TIMESTAMP_RE = re.compile(
     r"^\s*(\d{2}:\d{2}:\d{2},\d{3})\s+-->\s+"
@@ -64,7 +68,12 @@ PROVIDER_BLAZE = "blaze"
 
 PROVIDER_OPENAI = "openai"
 
+PROVIDER_GEMINI = "gemini"
+
 TRANSLATE_BATCH = 80  # Gửi cả đoạn dài để model hiểu ngữ cảnh/xưng hô.
+LLM_TRANSLATE_BATCH = 150  # Gemini/ChatGPT đọc được ngữ cảnh dài hơn nên lô lớn hơn.
+CJK_RE = re.compile(r"[一-鿿぀-ヿ]")  # chữ Hán, kana
+CJK_TARGETS = {"zh", "ja"}
 
 TRANSLATE_FALLBACK_BATCH = 20
 
@@ -232,11 +241,30 @@ def _parse_numbered(output: str, expected: int) -> list[str] | None:
 
 
 PROPER_NAME_RULE = (
-    "Do NOT translate titles and brand names: names of games, films, shows, apps, channels, "
-    "brands and products must use their official international name (usually the English title, "
-    "e.g. the horror game 恐怖老奶奶 / 恐怖奶奶 is 'Granny', 恐怖老奶奶2 is 'Granny 2', "
-    "波比的游戏时间 is 'Poppy Playtime'), never a literal translation. Words already written in "
-    "Latin letters (names, English words, usernames) stay exactly as written."
+    "PROPER NAMES ARE NEVER TRANSLATED BY MEANING. Names of games, films, shows, apps, channels, "
+    "brands, products, maps, levels, bosses and monsters must use their official international "
+    "name (usually the English title, e.g. the horror game 恐怖老奶奶 / 恐怖奶奶 is 'Granny', "
+    "恐怖老奶奶2 is 'Granny 2', 波比的游戏时间 is 'Poppy Playtime', 屋里有人 is 'Someone's "
+    "Inside'). If you are not sure of the official name, keep a short faithful English title "
+    "rather than a Vietnamese description. Chinese personal names use their Sino-Vietnamese "
+    "(Hán-Việt) reading (杨超越 → Dương Siêu Việt); nicknames/usernames stay as written. Words "
+    "already in Latin letters (names, English words, usernames, OK, nice) stay exactly as written."
+)
+
+STYLE_RULE_VI = (
+    "Write like a native Vietnamese subtitle/dubbing translator, not word-by-word: translate the "
+    "meaning and tone of the whole sentence in context, use natural everyday spoken Vietnamese, "
+    "translate idioms, slang and memes by their meaning, keep the speaker's emotion (excited, "
+    "scared, joking, sarcastic) and interjections natural (ơ, ái chà, trời ơi...). For gaming or "
+    "streamer videos use the usual Vietnamese gamer wording (speedrun, phá đảo, máu, quái, "
+    "boss, skill...). A streamer calling viewers 宝宝/宝贝们 is 'các bảo bối' (keep it "
+    "consistent); a streamer referring to themself as 主播 (speech recognition often writes "
+    "主包) speaks in first person: 'mình' (never 'streamer' or 'chủ bao'); but when viewers "
+    "call out to the streamer (vocative, e.g. a quoted question \"主播，主播…\") write "
+    "'streamer ơi'. Prefer plain "
+    "everyday Vietnamese over literary Sino-Vietnamese idioms the audience may not know "
+    "(秦王绕柱 → chạy vòng quanh cột). Keep each line about as short as the original so it fits "
+    "the dubbing time. The output must contain no Chinese characters."
 )
 
 
@@ -275,6 +303,8 @@ def _instructions(
         "natural for voice-over."
     )
     rules.append(PROPER_NAME_RULE)
+    if target == "vi":
+        rules.append(STYLE_RULE_VI)
     if extra:
         rules.append(extra)
     if context:
@@ -361,6 +391,191 @@ def _openai_call(system: str, user: str, openai_key: str, model: str, log: LogFn
 
 
 # ---------------------------------------------------------------------------
+# Gemini: nhiều key dùng lần lượt, nhiều model lùi dần khi quá tải.
+# ---------------------------------------------------------------------------
+
+GEMINI_RETRY_OVERLOAD = 2  # Số lần thử lại 1 model khi Google báo quá tải trước khi đổi model.
+GEMINI_READ_TIMEOUT = 180  # Lô 150 dòng thường xong trong ~1 phút; quá 3 phút coi như model treo.
+GEMINI_MAX_CYCLES = 3  # Mọi model đều bận: chờ rồi thử lại từ đầu tối đa 3 vòng.
+GEMINI_CYCLE_WAIT = 30
+GEMINI_QUOTA_COOLDOWN = 600  # Key báo hết hạn mức được thử lại sau 10 phút (có thể chỉ là hạn mức/phút).
+
+
+_GEMINI_POOL: GeminiPool | None = None  # giữ vị trí key giữa các file trong cùng phiên app
+
+
+class GeminiPool:
+    """Dùng key theo thứ tự: key hết hạn mức (429) → key kế tiếp; key hỏng → bỏ hẳn.
+
+    Model đang chạy tốt được giữ nguyên cho cả file để giọng dịch thống nhất; chỉ khi model
+    quá tải liên tục hoặc mọi key đều hết hạn mức với model đó mới lùi xuống model kế tiếp.
+    """
+
+    def __init__(self, keys: list[str], models: list[str], log: LogFn) -> None:
+        self.keys = keys
+        self.models = models
+        self.log = log
+        self.key_index = 0
+        self.model_index = 0
+        self.dead_keys: set[int] = set()
+        self.cycles = 0  # số vòng đã chờ vì mọi model đều bận
+        self.exhausted: dict[tuple[int, int], float] = {}  # (model, key) → lúc báo hết hạn mức
+
+    @classmethod
+    def from_env(cls, log: LogFn) -> GeminiPool:
+        raw = env_value("GEMINI_API_KEYS") or ""
+        keys = [key.strip() for key in re.split(r"[,\s]+", raw) if key.strip()]
+        # Cách viết dễ đọc: mỗi key 1 dòng GEMINI_KEY_1=..., GEMINI_KEY_2=... (dùng theo số thứ tự).
+        numbered = sorted(
+            (int(match.group(1)), str(value).strip())
+            for name, value in dotenv_values(ENV_PATH).items()
+            if value and (match := re.fullmatch(r"GEMINI_KEY_(\d+)", name))
+        )
+        keys += [value for _number, value in numbered if value not in keys]
+        # Chỉ dùng đúng danh sách GEMINI_API_KEYS người dùng khai báo (không tự lấy thêm key khác).
+        if not keys:
+            raise ToolError("Chưa có key Gemini (GEMINI_KEY_1=..., hoặc GEMINI_API_KEYS) trong file .env.")
+        models_raw = env_value("GEMINI_MODELS")
+        models = (
+            [m.strip() for m in models_raw.split(",") if m.strip()]
+            if models_raw else list(DEFAULT_GEMINI_MODELS)
+        )
+        global _GEMINI_POOL
+        pool = _GEMINI_POOL
+        if pool is not None and pool.keys == keys and pool.models == models:
+            pool.log = log
+            pool.model_index = 0  # mỗi file thử lại model tốt nhất trước
+            pool.cycles = 0
+        else:
+            pool = cls(keys, models, log)
+            _GEMINI_POOL = pool
+        return pool
+
+    @property
+    def model(self) -> str:
+        return self.models[self.model_index]
+
+    def _usable_keys(self) -> list[int]:
+        count = len(self.keys)
+        order = [(self.key_index + step) % count for step in range(count)]
+        return [
+            i for i in order
+            if i not in self.dead_keys
+            and time.time() - self.exhausted.get((self.model_index, i), 0) > GEMINI_QUOTA_COOLDOWN
+        ]
+
+    def _next_model(self, reason: str) -> None:
+        if self.model_index + 1 >= len(self.models):
+            if self.cycles < GEMINI_MAX_CYCLES:
+                # Google quá tải thường chỉ vài chục giây: chờ rồi thử lại từ model tốt nhất.
+                self.cycles += 1
+                self.log(
+                    f"Gemini: {self.model} {reason}; mọi model đều bận, chờ {GEMINI_CYCLE_WAIT} "
+                    f"giây rồi thử lại từ đầu (lần {self.cycles}/{GEMINI_MAX_CYCLES})..."
+                )
+                time.sleep(GEMINI_CYCLE_WAIT)
+                self.model_index = 0
+                return
+            raise ToolError(
+                f"Gemini không dùng được: {reason}. Đã thử hết {len(self.models)} model và "
+                f"{len(self.keys)} key. Thử lại sau hoặc chọn Blaze."
+            )
+        old = self.model
+        self.model_index += 1
+        self.log(f"Gemini: {old} {reason}, chuyển sang model {self.model}.")
+
+    def generate(self, system: str, user: str) -> str:
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+        }
+        overloaded = 0
+        while True:
+            usable = self._usable_keys()
+            if not usable:
+                self._next_model("đã hết hạn mức trên mọi key")
+                overloaded = 0
+                continue
+            index = usable[0]
+            if index != self.key_index:
+                self.log(f"Gemini: chuyển sang key số {index + 1}/{len(self.keys)}.")
+                self.key_index = index
+            try:
+                response = requests.post(
+                    GEMINI_URL.format(model=self.model),
+                    headers={"x-goog-api-key": self.keys[index]},
+                    json=body,
+                    timeout=(20, GEMINI_READ_TIMEOUT),
+                )
+            except requests.Timeout:
+                # Model treo khi quá tải: đổi model ngay thay vì chờ thêm vài phút
+                # (model cuối danh sách thì thử lại vài lần rồi mới báo lỗi).
+                overloaded += 1
+                last = self.model_index + 1 >= len(self.models)
+                if not last or overloaded > GEMINI_RETRY_OVERLOAD:
+                    self._next_model(f"không trả lời sau {GEMINI_READ_TIMEOUT} giây")
+                    overloaded = 0
+                else:
+                    self.log(f"Gemini: {self.model} trả lời quá chậm, thử lại...")
+                continue
+            except requests.RequestException as exc:
+                overloaded += 1
+                if overloaded > GEMINI_RETRY_OVERLOAD:
+                    self._next_model(f"lỗi kết nối ({type(exc).__name__})")
+                    overloaded = 0
+                else:
+                    self.log(f"Gemini: lỗi kết nối ({type(exc).__name__}), thử lại...")
+                    time.sleep(5)
+                continue
+            if response.status_code == 200:
+                return self._text(response)
+            try:
+                error = response.json().get("error") or {}
+            except ValueError:
+                error = {}
+            status = str(error.get("status") or response.status_code)
+            message = str(error.get("message") or response.text[:200])
+            if response.status_code == 429:
+                self.exhausted[(self.model_index, index)] = time.time()
+                self.log(f"Gemini: key số {index + 1} hết hạn mức với {self.model}.")
+                continue
+            if response.status_code in (400, 401, 403) and (
+                "API_KEY" in message.upper() or status in ("PERMISSION_DENIED", "UNAUTHENTICATED")
+                or "API key" in message
+            ):
+                self.dead_keys.add(index)
+                self.log(f"Gemini: key số {index + 1} không dùng được ({status}), bỏ qua.")
+                continue
+            if response.status_code == 404:
+                self._next_model("không có với tài khoản này")
+                overloaded = 0
+                continue
+            if response.status_code in (500, 502, 503, 504):
+                overloaded += 1
+                if overloaded > GEMINI_RETRY_OVERLOAD:
+                    self._next_model("đang quá tải")
+                    overloaded = 0
+                else:
+                    time.sleep(5 * overloaded)
+                continue
+            raise ToolError(f"Gemini lỗi HTTP {response.status_code} ({status}): {message[:300]}")
+
+    @staticmethod
+    def _text(response: requests.Response) -> str:
+        try:
+            payload = response.json()
+            candidate = (payload.get("candidates") or [{}])[0]
+            parts = (candidate.get("content") or {}).get("parts") or []
+        except (ValueError, AttributeError, IndexError) as exc:
+            raise ToolError("Gemini trả về dữ liệu không đúng định dạng.") from exc
+        text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+        if not text.strip():
+            reason = candidate.get("finishReason") or (payload.get("promptFeedback") or {})
+            raise ToolError(f"Gemini không trả về nội dung (lý do: {reason}).")
+        return text
+
+
+# ---------------------------------------------------------------------------
 # Bảng thuật ngữ: lập 1 lần từ cả kịch bản, dùng cho mọi lô để tên gọi nhất quán.
 # ---------------------------------------------------------------------------
 
@@ -397,6 +612,10 @@ def _glossary_request(target: str, asr_source: bool) -> str:
     )
     rules.append(PROPER_NAME_RULE + " In the glossary, such titles use the official name as "
                  "their translation column.")
+    rules.append(
+        "Do not list how the speaker refers to themself or to the audience (我, 主播/主包, "
+        "宝宝, 大家...), pronouns, or ordinary words; only real names and recurring things."
+    )
     return "\n".join(rules)
 
 
@@ -514,6 +733,16 @@ def translate_srt(
             return _openai_call(requirements, text, key, model, log)
 
         log(f"Dịch bằng ChatGPT (model {model}) sang {TARGET_LANGUAGES.get(target, target)}...")
+    elif provider == PROVIDER_GEMINI:
+        pool = GeminiPool.from_env(log)
+
+        def raw_call(text: str, requirements: str) -> str:
+            return pool.generate(requirements, text)
+
+        log(
+            f"Dịch bằng Gemini ({pool.model}, {len(pool.keys)} key dùng lần lượt) sang "
+            f"{TARGET_LANGUAGES.get(target, target)}..."
+        )
     else:
         key = env_value("BLAZE_API_KEY")
         if not key:
@@ -549,6 +778,15 @@ def translate_srt(
         glossary = [entry for entry in glossary if entry[0] not in fixed_terms]
         log(f"Dùng từ điển tên riêng chung ({len(fixed)} mục): {GLOBAL_GLOSSARY_PATH.name}")
     extra = _instructions_extra(glossary, asr_source, fixed)
+    llm = provider in (PROVIDER_GEMINI, PROVIDER_OPENAI)
+    batch_size = LLM_TRANSLATE_BATCH if llm else TRANSLATE_BATCH
+    if llm and len(cues) > batch_size:
+        # Model lớn đọc được cả kịch bản: gửi kèm toàn bộ bản gốc để hiểu ngữ cảnh mọi lô.
+        script_lines = "\n".join(" ".join(cue.text.split()) for cue in cues)
+        extra = (extra + "\n" if extra else "") + (
+            "The WHOLE original script, for understanding the story only (translate only the "
+            "numbered lines you are given):\n" + script_lines
+        )
 
     def call(texts: list[str], tags: list[str | None] | None, context: str) -> str:
         return raw_call(
@@ -597,11 +835,37 @@ def translate_srt(
         return parts
 
     progress(0, total)
-    for start in range(0, total, TRANSLATE_BATCH):
-        end = min(start + TRANSLATE_BATCH, total)
-        translated.extend(translate_range(start, end, TRANSLATE_BATCH))
+    for start in range(0, total, batch_size):
+        end = min(start + batch_size, total)
+        translated.extend(translate_range(start, end, batch_size))
         progress(len(translated), total)
         log(f"Đã dịch {len(translated)}/{total} dòng.")
+
+    if target not in CJK_TARGETS:
+        # Model đôi khi để lọt chữ Trung giữa câu (vd. "bên右"): gom các dòng đó dịch lại
+        # trong 1 lần gọi (tiết kiệm hạn mức), tối đa 2 vòng.
+        for _round in range(2):
+            bad = [i for i, text in enumerate(translated) if CJK_RE.search(text)]
+            if not bad:
+                break
+            log(f"{len(bad)} dòng còn sót chữ gốc, dịch lại: {', '.join(str(i + 1) for i in bad[:15])}")
+            texts = [cues[i].text for i in bad]
+            tags = [all_tags[i] for i in bad] if all_tags else None
+            pairs = "\n".join(
+                f"{' '.join(cues[i].text.split())} => {translated[i]}" for i in bad
+            )
+            hint = (
+                "These lines were translated before but still contain untranslated Chinese "
+                "characters. Translate them fully into the target language:\n" + pairs
+            )
+            retry = _parse_numbered(call(texts, tags, hint), len(bad))
+            if retry:
+                for i, text in zip(bad, retry):
+                    if not CJK_RE.search(text):
+                        translated[i] = text
+        for i, text in enumerate(translated):
+            if CJK_RE.search(text):
+                log(f"Dòng {i + 1} vẫn còn chữ gốc chưa dịch: {text[:60]}")
 
     translated = [_match_end_period(cue.text, text) for cue, text in zip(cues, translated)]
     write_srt(
@@ -640,7 +904,7 @@ def main() -> int:
     parser.add_argument("--from", dest="source", default="zh", help="Ngôn ngữ gốc (mặc định zh, 'auto' = tự nhận diện)")
     parser.add_argument("--to", dest="target", default="vi", help="Ngôn ngữ đích (mặc định vi)")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--provider", default=PROVIDER_BLAZE, choices=[PROVIDER_BLAZE, PROVIDER_OPENAI])
+    parser.add_argument("--provider", default=PROVIDER_BLAZE, choices=[PROVIDER_BLAZE, PROVIDER_GEMINI, PROVIDER_OPENAI])
     parser.add_argument("--no-glossary", action="store_true", help="Không lập/dùng bảng thuật ngữ")
     parser.add_argument("--clean-source", action="store_true",
                         help="File gốc là phụ đề chuẩn (không phải nhận dạng giọng nói)")

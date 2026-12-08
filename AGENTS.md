@@ -8,7 +8,7 @@ Mặc định: **Tiếng Trung (zh) → Tiếng Việt (vi)**. Giữ nguyên s�
 | File | Vai trò |
 |---|---|
 | `srt_translator_app.py` | Giao diện (chọn file, ngôn ngữ, nút Dịch, tiến độ, nhật ký). Điểm vào: `main()`. |
-| `srt_translate.py` | Logic dịch + CLI. Hàm chính: `translate_srt(source, output, target, provider, log, progress, genders, source_language, use_glossary, asr_source, glossary_path)`. |
+| `srt_translate.py` | Logic dịch + CLI (provider `blaze`, `gemini`, `openai`). Hàm chính: `translate_srt(source, output, target, provider, log, progress, genders, source_language, use_glossary, asr_source, glossary_path)`. |
 | `srt_stt.py` | Video/audio → SRT bằng Blaze STT (`blaze-stt-3`, `POST /v1/stt/execute`). FFmpeg tách audio mono 16 kHz, cắt đoạn 10 phút. Hàm chính: `transcribe_to_srt(source, output, language, log, progress)`. Có CLI. |
 | `Mở ứng dụng.bat` | Launcher cho người dùng: tạo `.venv`, cài thư viện, mở app bằng `pythonw`. |
 | `tu_dien_chung.txt` | Từ điển tên riêng của người dùng, dùng cho MỌI lần dịch, ưu tiên cao nhất. Dòng `chữ gốc => cách viết bắt buộc`. Có trong repo; app tự tạo lại từ mẫu nếu bị xóa. |
@@ -21,6 +21,7 @@ Thư mục tự chứa, không phụ thuộc `../SRT Voice Generator`.
 
 - Windows, Python 3.10+ có Tkinter.
 - FFmpeg (chỉ cần khi đầu vào là video/audio): `ffmpeg/ffmpeg.exe` trong thư mục app, hoặc trên PATH (`find_ffmpeg()`).
+- `.env` có `GEMINI_KEY_1=...`, `GEMINI_KEY_2=...` (dùng theo số thứ tự; `GEMINI_API_KEYS=k1,k2` cũng được; KHÔNG tự lấy `GEMINI_API_KEY`) (provider `gemini`, mặc định trong app khi có key). `GEMINI_MODELS` tùy chọn (mặc định `DEFAULT_GEMINI_MODELS`: 3.8-flash → 3.7 → 3.6 → 3.5; dòng Pro không có quota free).
 - `.env` có `BLAZE_API_KEY=...` (bắt buộc với provider `blaze`). `OPENAI_API_KEY` chỉ cần khi chọn ChatGPT.
 - Kiểm tra key tồn tại mà không lộ giá trị: `grep -o '^[A-Z_]*=' .env`
 
@@ -67,11 +68,14 @@ Kỳ vọng in: `Tiếng Trung (zh) -> Tiếng Việt (vi)`.
 
 ## Hành vi cần biết
 
+- **Tải qua web (link Douyin)**: app KHÔNG tự tải từ Douyin (Douyin chặn tải tự động; không lách). Nút *Tải qua web* chỉ: lấy URL từ đoạn chia sẻ (`extract_url`), chép vào clipboard, mở `DOWNLOAD_SITE` (mặc định `https://tainhanhvideo.com/`, đổi bằng env `DOWNLOAD_SITE_URL`) trên trình duyệt; người dùng tự bấm tải. App theo dõi thư mục Downloads thật (`downloads_dir()`, Known Folder của Windows) mỗi giây, nhận file media có mtime sau lúc bấm, bỏ qua file đang tải (`.crdownload`, `.part`...), chờ kích thước đứng yên qua 2 lần kiểm tra, rồi `start([file])`. Hết hạn sau 15 phút; bấm lại nút để hủy.
 - **Đầu vào video/audio** (`MEDIA_SUFFIXES`): STT theo ngôn ngữ gốc (nếu STT không hỗ trợ ngôn ngữ đó thì dùng `zh`) → `<tên video>_<mã gốc>.srt` (nếu đã có thì DÙNG LẠI, không gọi STT) → dịch ra `<tên video>_<mã đích>.srt`, bảng thuật ngữ `<tên video>_<mã gốc>_thuat_ngu.txt`. Với video, `asr_source` luôn bật. Thanh tiến độ: 50% STT + 50% dịch.
 - Tên file ra: `<tên gốc>_<mã đích>.srt` cạnh file gốc (đuôi `_zh` cũ được bỏ: `phim_zh.srt` → `phim_vi.srt`), hoặc vào thư mục ở ô "Lưu vào". Hỏi trước khi ghi đè.
 - **Bảng thuật ngữ** (mặc định bật): trước khi dịch, gửi cả kịch bản cho Blaze 1 lần để lập bảng `chữ trong file => chữ đúng => bản dịch` (tên nhân vật, đồ vật...). Lưu ở `<tên file gốc>_thuat_ngu.txt` cạnh file gốc; nếu file đã có thì dùng lại (người dùng có thể sửa tay). Bảng được gửi kèm mọi lô để tên gọi thống nhất cả phim.
 - **Chế độ file gốc nhận dạng giọng nói** (mặc định bật, `asr_source`): báo model rằng file gốc có thể sai chữ đồng âm (vd. 保野柜 = 保险柜) để nó đoán lại nghĩa đúng. Tắt bằng `--clean-source` khi file gốc là phụ đề chuẩn.
 - Tên game/phim/thương hiệu được giữ tên chính thức quốc tế (`PROPER_NAME_RULE`), chữ Latin có sẵn giữ nguyên. Mục trong `tu_dien_chung.txt` ghi đè mục cùng tên trong bảng thuật ngữ của file.
+- **Gemini** (`GeminiPool`): key dùng lần lượt, vị trí key giữ giữa các file trong cùng phiên; 429 → key kế tiếp (key đó thử lại sau 10 phút); 400/403 key hỏng → bỏ; 503/timeout → lùi model kế tiếp (mỗi file thử lại model tốt nhất trước). Lô 150 dòng (`LLM_TRANSLATE_BATCH`) + gửi kèm toàn bộ kịch bản gốc làm ngữ cảnh. Dòng dịch còn sót chữ Hán/kana được dịch lại riêng (tối đa 2 lần).
+- Quy tắc văn phong tiếng Việt (`STYLE_RULE_VI`): dịch theo nghĩa/ngữ cảnh, giọng streamer gaming, 宝宝 → "các bảo bối", 主播/主包 tự xưng → "mình", tránh thành ngữ Hán-Việt khó hiểu, không để sót chữ Trung.
 - Bỏ dấu chấm cuối câu mà model tự thêm nếu dòng gốc không có.
 - Dịch theo lô 80 dòng kèm 12 dòng đã dịch trước đó làm ngữ cảnh để giữ xưng hô/tên nhân vật nhất quán. Nếu model trả lệch số dòng, tự chia nhỏ (20 dòng → từng dòng).
 - HTTP 429/5xx được tự chờ và thử lại (đọc `detail.retry_after_seconds` của Blaze).

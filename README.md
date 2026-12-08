@@ -3,13 +3,15 @@
 Ứng dụng Windows đơn giản để dịch phụ đề bằng [Blaze API](https://blaze.vn): chọn **file SRT hoặc video/audio**, bấm **Dịch**, nhận file SRT đã dịch.
 
 - **Nạp thẳng video/audio** (mp4, mkv, mov, mp3, wav...): app dùng Blaze STT nhận dạng giọng nói thành SRT tiếng Trung (`<tên>_zh.srt`), rồi dịch sang tiếng Việt (`<tên>_vi.srt`).
+- **Link Douyin (bán tự động)**: dán link vào ô *Link video* → bấm **Tải qua web**. App chép link và mở trang tải (mặc định tainhanhvideo.com); bạn dán link, bấm tải trên trang. App tự phát hiện file mới trong thư mục Downloads và dịch luôn. Đổi trang tải bằng biến `DOWNLOAD_SITE_URL` trong môi trường.
 - Mặc định: **Tiếng Trung → Tiếng Việt** (đổi được sang nhiều ngôn ngữ khác).
 - Giữ nguyên số thứ tự và thời gian từng dòng, chỉ dịch nội dung.
 - Dịch theo ngữ cảnh cả phim để xưng hô nhất quán.
 - **Bảng thuật ngữ tự động**: đọc cả kịch bản trước để tên nhân vật, đồ vật được dịch thống nhất; lưu ra file `<tên>_thuat_ngu.txt` để bạn sửa tay rồi dịch lại.
 - **Giữ nguyên tên riêng**: tên game, phim, thương hiệu dùng tên chính thức (vd. 恐怖老奶奶 → Granny), không dịch nghĩa. Thêm tên của bạn vào `tu_dien_chung.txt` (nút **Tên riêng giữ nguyên...** trong app) để ép dùng đúng cách viết cho mọi lần dịch.
 - Hỗ trợ phụ đề tạo từ nhận dạng giọng nói (tự đoán lại chữ bị nhận sai).
-- Dịch nhiều file một lần. Có thể dùng ChatGPT thay cho Blaze.
+- **Dịch bằng Gemini (mặc định khi có key, dịch hay hơn)**: nhiều key dùng lần lượt, key hết hạn mức tự chuyển key kế tiếp; model mới nhất quá tải thì tự lùi model. Hoặc chọn Blaze / ChatGPT.
+- Dịch nhiều file một lần.
 
 ## Cài đặt
 
@@ -18,6 +20,12 @@
    ```
    BLAZE_API_KEY=key_của_bạn
    ```
+   Muốn dịch bằng Gemini (khuyên dùng), thêm một hoặc nhiều key (lấy tại aistudio.google.com/apikey), mỗi key một dòng, app dùng lần lượt theo số thứ tự:
+   ```
+   GEMINI_KEY_1=key_thứ_nhất
+   GEMINI_KEY_2=key_thứ_hai
+   ```
+   Tùy chọn: `GEMINI_MODELS=gemini-3.8-flash,gemini-3.6-flash` để đổi thứ tự model.
 3. Nếu muốn nạp video: cài [FFmpeg](https://ffmpeg.org/download.html) và thêm vào PATH (vd. `winget install Gyan.FFmpeg`), hoặc đặt `ffmpeg.exe` vào thư mục `ffmpeg/` cạnh app. Chỉ dịch SRT thì không cần.
 4. Nhấp đúp **`Mở ứng dụng.bat`**. Lần đầu sẽ tự tạo môi trường Python và cài thư viện.
 
