@@ -257,8 +257,9 @@ STYLE_RULE_VI = (
     "translate idioms, slang and memes by their meaning, keep the speaker's emotion (excited, "
     "scared, joking, sarcastic) and interjections natural (ơ, ái chà, trời ơi...). For gaming or "
     "streamer videos use the usual Vietnamese gamer wording (speedrun, phá đảo, máu, quái, "
-    "boss, skill...). A streamer calling viewers 宝宝/宝贝们 is 'các bảo bối' (keep it "
-    "consistent); a streamer referring to themself as 主播 (speech recognition often writes "
+    "boss, skill...). Whenever the streamer addresses the viewers with a term of endearment "
+    "(宝宝, 宝宝们, 宝贝, 宝贝们, 宝子, 宝子们, 宝贝儿, 亲爱的, 家人们...), ALWAYS write "
+    "'bảo bối' / 'các bảo bối' (never 'bé yêu', 'các bé', 'cưng', 'cục cưng'); a streamer referring to themself as 主播 (speech recognition often writes "
     "主包) speaks in first person: 'mình' (never 'streamer' or 'chủ bao'); but when viewers "
     "call out to the streamer (vocative, e.g. a quoted question \"主播，主播…\") write "
     "'streamer ơi'. Prefer plain "
@@ -868,11 +869,26 @@ def translate_srt(
                 log(f"Dòng {i + 1} vẫn còn chữ gốc chưa dịch: {text[:60]}")
 
     translated = [_match_end_period(cue.text, text) for cue, text in zip(cues, translated)]
+    if target == "vi":
+        translated = [fix_viewer_terms(text) for text in translated]
     write_srt(
         [Cue(cue.index, cue.start_ms, cue.end_ms, text) for cue, text in zip(cues, translated)],
         output,
     )
     return total
+
+
+# Cách gọi người xem phải luôn là "bảo bối" (yêu cầu người dùng): sửa cứng sau khi dịch,
+# kể cả khi model lỡ dùng "bé yêu"/"cục cưng".
+VIEWER_TERM_RE = re.compile(r"\b(cục cưng|bé yêu)\b", re.IGNORECASE)
+
+
+def fix_viewer_terms(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return "Bảo bối" if word[:1].isupper() else "bảo bối"
+
+    return VIEWER_TERM_RE.sub(replace, text)
 
 
 def _match_end_period(original: str, translation: str) -> str:
