@@ -12,6 +12,7 @@
 - Hỗ trợ phụ đề tạo từ nhận dạng giọng nói (tự đoán lại chữ bị nhận sai).
 - **Dịch bằng Gemini (mặc định khi có key, dịch hay hơn)**: nhiều key dùng lần lượt, key hết hạn mức tự chuyển key kế tiếp; model mới nhất quá tải thì tự lùi model. Hoặc chọn Blaze / ChatGPT.
 - **Hàng đợi nhiều file**: danh sách có cột trạng thái (Chờ / Đang dịch / Xong / Lỗi). Chỉ file *Chờ* được dịch, file đã xong không bị dịch lại. Có thể thêm file trong lúc đang dịch, app tự dịch tiếp. Bỏ file bằng nút **Bỏ file đã chọn** hoặc phím Delete.
+- **Mỗi video một thư mục riêng**: phụ đề gốc, bản dịch và bảng thuật ngữ nằm trong thư mục mang tên video, tạo bên trong thư mục lưu (hoặc cạnh file gốc nếu ô *Lưu vào* để trống). File video gốc không bị di chuyển.
 - **Nhớ cài đặt**: thư mục lưu, ngôn ngữ, cách dịch và các tùy chọn được lưu vào `settings.json` cạnh app, lần mở sau dùng lại.
 - Streamer gọi người xem (宝宝, 宝贝, 宝子...) luôn dịch là **"bảo bối" / "các bảo bối"** (app tự sửa nếu model lỡ viết "bé yêu", "cục cưng").
 

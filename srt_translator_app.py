@@ -8,10 +8,12 @@ Dùng BLAZE_API_KEY (hoặc OPENAI_API_KEY) trong file .env cùng thư mục.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import queue
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -63,13 +65,40 @@ def _label(code: str, names: dict[str, str]) -> str:
     return f"{names[code]} ({code})" if code != AUTO else names[code]
 
 
+# Giới hạn độ dài tên thư mục: tên video Douyin rất dài dễ vượt giới hạn đường dẫn của Windows.
+MAX_FOLDER_NAME = 60
+
+
+def video_dir(source: Path, folder: Path | None) -> Path:
+    """Thư mục riêng của một video: <thư mục lưu>/<tên video> (phim.mp4 và phim_zh.srt chung một chỗ)."""
+    base = folder or source.parent
+    stem = source.stem
+    for code in TARGET_LANGUAGES:
+        if stem.lower().endswith(f"_{code}"):
+            stem = stem[: -len(code) - 1]
+            break
+    name = stem.rstrip(" .")  # Windows không cho tên thư mục kết thúc bằng dấu cách/dấu chấm
+    if len(name) > MAX_FOLDER_NAME:
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:6]
+        name = f"{name[:MAX_FOLDER_NAME].rstrip(' .')}_{digest}"
+    if not name or base.name == name:
+        return base  # file đã nằm sẵn trong thư mục riêng của nó
+    return base / name
+
+
 def output_path_for(source: Path, target: str, folder: Path | None) -> Path:
-    return default_output_path(source, target, folder)
+    return default_output_path(source, target, video_dir(source, folder))
 
 
 def source_srt_for(media: Path, language: str, folder: Path | None) -> Path:
-    """SRT ngôn ngữ gốc tạo từ video: <tên video>_<mã gốc>.srt."""
-    return (folder or media.parent) / f"{media.stem}_{language}.srt"
+    """SRT ngôn ngữ gốc tạo từ video: <tên video>_<mã gốc>.srt trong thư mục riêng."""
+    return video_dir(media, folder) / f"{media.stem}_{language}.srt"
+
+
+def reuse_old_file(old: Path, new: Path) -> None:
+    """Bản cũ lưu chung một thư mục: chép sang thư mục riêng để khỏi phải tạo lại."""
+    if old != new and old.is_file() and not new.exists():
+        shutil.copy2(old, new)
 
 
 MEDIA_PATTERN = " ".join(f"*{suffix}" for suffix in MEDIA_SUFFIXES)
@@ -282,7 +311,7 @@ class TranslatorApp:
         )
         ttk.Label(
             frame, foreground="#666",
-            text="Để trống = lưu cạnh file gốc, tên dạng <tên>_vi.srt. App nhớ thư mục, ngôn ngữ "
+            text="Mỗi video có thư mục riêng nằm trong đây. Để trống = tạo cạnh file gốc. App nhớ thư mục, ngôn ngữ "
             "và cách dịch cho lần mở sau.",
             wraplength=520,
         ).grid(row=5, column=1, columnspan=2, sticky="w", padx=10)
@@ -300,7 +329,7 @@ class TranslatorApp:
         ).pack(anchor="w")
         ttk.Label(
             options, foreground="#666",
-            text="Bảng thuật ngữ lưu thành <tên>_thuat_ngu.txt cạnh file gốc. Sửa file đó rồi "
+            text="Bảng thuật ngữ lưu thành <tên>_thuat_ngu.txt trong thư mục của video. Sửa file đó rồi "
             "dịch lại để dùng đúng từ bạn muốn; xóa file để app lập lại.",
             wraplength=560,
         ).pack(anchor="w", pady=(2, 0))
@@ -642,6 +671,8 @@ class TranslatorApp:
             return progress
 
         try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            base = settings.folder or src.parent
             srt_source = src
             file_source_language = settings.source
             file_asr = settings.asr_source
@@ -649,6 +680,7 @@ class TranslatorApp:
                 stt_language = stt_language_for(settings.source)
                 srt_source = source_srt_for(src, stt_language, settings.folder)
                 file_source_language = stt_language
+                reuse_old_file(base / srt_source.name, srt_source)
                 file_asr = True  # phụ đề từ nhận dạng giọng nói luôn có thể sai chữ
                 if srt_source.is_file():
                     self.log(
@@ -662,11 +694,15 @@ class TranslatorApp:
                     )
                     self.log(f"Đã tạo phụ đề gốc {lines} dòng → {srt_source.name}")
                 self.events.put(("status", f"Đang dịch file {label}: {src.name}"))
+            glossary_path = out.parent / glossary_path_for(srt_source).name
+            # Video: SRT/bảng thuật ngữ cũ ở thư mục lưu. SRT: bảng thuật ngữ cũ cạnh file gốc.
+            old_dir = base if media else src.parent
+            reuse_old_file(old_dir / glossary_path.name, glossary_path)
             count = translate_srt(
                 srt_source, out, settings.target, settings.provider, log=self.log,
                 progress=reporter(1), source_language=file_source_language,
                 use_glossary=settings.use_glossary, asr_source=file_asr,
-                glossary_path=glossary_path_for(srt_source),
+                glossary_path=glossary_path,
             )
         except (ToolError, ValueError, OSError) as exc:
             self.log(f"Lỗi: {exc}")
