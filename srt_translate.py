@@ -248,8 +248,26 @@ PROPER_NAME_RULE = (
     "Inside'). If you are not sure of the official name, keep a short faithful English title "
     "rather than a Vietnamese description. Chinese personal names use their Sino-Vietnamese "
     "(Hán-Việt) reading (杨超越 → Dương Siêu Việt); nicknames/usernames stay as written. Words "
-    "already in Latin letters (names, English words, usernames, OK, nice) stay exactly as written."
+    "already in Latin letters (names, English words, usernames, OK, nice) stay exactly as written. "
+    "Never copy Chinese/Japanese title or bracket marks (《》〈〉「」『』【】) or angle brackets "
+    "(< >) into the translation: they are read aloud as 'less than / greater than' by the "
+    "voice-over. Write titles in plain double quotes instead (《Title》 → \"Title\") or with "
+    "no marks at all."
 )
+
+# Dấu ngoặc kiểu Trung/Nhật và dấu < > bị giọng đọc TTS đọc thành "nhỏ hơn / lớn hơn":
+# cặp dấu → ngoặc kép thường, dấu lẻ → bỏ (riêng < > lẻ giữ lại vì có thể là phép so sánh "5 < 6").
+# Chạy sau khi dịch với mọi ngôn ngữ đích không phải zh/ja.
+TITLE_PAIR_RE = re.compile(r"[《〈「『【<«‹≪〔［]\s*([^《》〈〉「」『』【】<>«»‹›≪≫〔〕［］\n]*?)\s*[》〉」』】>»›≫〕］]")
+TITLE_MARK_RE = re.compile(r"[《》〈〉「」『』【】«»‹›≪≫〔〕［］]")
+SRT_TAG_RE = re.compile(r"</?(?:i|b|u|s|font)\b[^<>]*>", re.IGNORECASE)
+
+
+def strip_title_marks(text: str) -> str:
+    text = SRT_TAG_RE.sub("", text)  # thẻ định dạng SRT (<i>, </b>, <font ...>) không phải tên
+    text = TITLE_PAIR_RE.sub(lambda m: f'"{m.group(1)}"' if m.group(1) else "", text)
+    text = TITLE_MARK_RE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
 
 STYLE_RULE_VI = (
     "Write like a native Vietnamese subtitle/dubbing translator, not word-by-word: translate the "
@@ -869,6 +887,8 @@ def translate_srt(
                 log(f"Dòng {i + 1} vẫn còn chữ gốc chưa dịch: {text[:60]}")
 
     translated = [_match_end_period(cue.text, text) for cue, text in zip(cues, translated)]
+    if target not in CJK_TARGETS:
+        translated = [strip_title_marks(text) for text in translated]
     if target == "vi":
         translated = [fix_viewer_terms(text) for text in translated]
     write_srt(

@@ -80,6 +80,7 @@ Kỳ vọng in: `Tiếng Trung (zh) -> Tiếng Việt (vi)` (nếu `settings.jso
 - **Gemini** (`GeminiPool`): key dùng lần lượt, vị trí key giữ giữa các file trong cùng phiên; 429 → key kế tiếp (key đó thử lại sau 10 phút); 400/403 key hỏng → bỏ; 503/timeout → lùi model kế tiếp (mỗi file thử lại model tốt nhất trước). Lô 150 dòng (`LLM_TRANSLATE_BATCH`) + gửi kèm toàn bộ kịch bản gốc làm ngữ cảnh. Dòng dịch còn sót chữ Hán/kana được dịch lại riêng (tối đa 2 lần).
 - Quy tắc văn phong tiếng Việt (`STYLE_RULE_VI`): dịch theo nghĩa/ngữ cảnh, giọng streamer gaming, gọi người xem (宝宝/宝贝/宝子/亲爱的...) → "bảo bối"/"các bảo bối" (với đích `vi`, `fix_viewer_terms` còn sửa cứng "bé yêu"/"cục cưng" → "bảo bối" sau khi dịch), 主播/主包 tự xưng → "mình", tránh thành ngữ Hán-Việt khó hiểu, không để sót chữ Trung.
 - Bỏ dấu chấm cuối câu mà model tự thêm nếu dòng gốc không có.
+- **Dấu ngoặc tên kiểu Trung/Nhật** (《》〈〉「」『』【】, và cặp `< >`): TTS đọc thành "nhỏ hơn / lớn hơn". `PROPER_NAME_RULE` cấm model chép các dấu này; sau khi dịch (đích không phải zh/ja), `strip_title_marks` đổi cặp dấu thành ngoặc kép `"..."`, bỏ dấu lẻ và thẻ định dạng SRT (`<i>`...). Dấu `<`/`>` đứng lẻ (phép so sánh) được giữ.
 - Dịch theo lô 80 dòng kèm 12 dòng đã dịch trước đó làm ngữ cảnh để giữ xưng hô/tên nhân vật nhất quán. Nếu model trả lệch số dòng, tự chia nhỏ (20 dòng → từng dòng).
 - HTTP 429/5xx được tự chờ và thử lại (đọc `detail.retry_after_seconds` của Blaze).
 - Chất lượng bản dịch phụ thuộc chữ gốc: SRT tạo bằng nhận dạng giọng nói có thể sai chữ → dịch sai theo.
